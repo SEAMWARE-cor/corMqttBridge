@@ -13,7 +13,8 @@
 // Subscription, as NGSI-LD defines it:
 //
 //   uri           mqtt[s]://[<user>[:<pass>]@]<host>[:<port>]/<topic>[/<subtopic>]*
-//   notifierInfo  MQTT-QoS (0, 1, 2 - default 0), MQTT-Version (mqtt3.1.1, mqtt5.0 - default mqtt5.0)
+//   notifierInfo  MQTT-QoS (0, 1, 2 - default 0), MQTT-Version (mqtt3.1.1, mqtt5.0 - default mqtt5.0), MQTT-Retain
+//                 (an extension: true publishes with the retain flag - default false)
 //
 // The message itself - the { "metadata": ..., "body": ... } envelope - is the broker's; this plugin
 // sends it as it is given. One connection per notification, as before the move: connect, publish,
@@ -159,15 +160,16 @@ static bool uriParse(const char* uri, MqttUri* uP)
 
 // -----------------------------------------------------------------------------
 //
-// infoSettings - MQTT-QoS and MQTT-Version out of the notifierInfo JSON text
+// infoSettings - MQTT-QoS, MQTT-Version and MQTT-Retain (an extension: the retain flag) out of the notifierInfo JSON text
 //
-// The broker validated both when the Subscription was created; a key this plugin does not know is
+// The broker validated them when the Subscription was created; a key this plugin does not know is
 // not its business (receiverInfo-like keys belong to the envelope, which the broker built).
 //
-static void infoSettings(const char* info, int* qosP, int* versionP)
+static void infoSettings(const char* info, int* qosP, int* versionP, bool* retainP)
 {
   *qosP     = 0;
   *versionP = MQTT_PROTOCOL_V5;                       // § 7.2 Table 7.2-1: the default is mqtt5.0
+  *retainP  = false;
 
   if (info == NULL)
     return;
@@ -199,6 +201,8 @@ static void infoSettings(const char* info, int* qosP, int* versionP)
       if ((qos >= 0) && (qos <= 2))
         *qosP = (int) qos;
     }
+    else if (strcasecmp(keyP->value.s, "MQTT-Retain") == 0)
+      *retainP = (strcmp(valP->value.s, "true") == 0);
     else if (strcasecmp(keyP->value.s, "MQTT-Version") == 0)
     {
       if (strcasecmp(valP->value.s, "mqtt3.1.1") == 0)
@@ -291,9 +295,10 @@ static int mqttNotify(const char* url, const char* payload, const char* info, bo
     return BRIDGE_BAD_INPUT;
   }
 
-  int qos;
-  int version;
-  infoSettings(info, &qos, &version);
+  int  qos;
+  int  version;
+  bool retain;
+  infoSettings(info, &qos, &version, &retain);
 
   PubState          pub  = { -1, false, -1, false };
   struct mosquitto* mosq = mosquitto_new(NULL, true, &pub);    // client id generated, clean session
@@ -331,7 +336,7 @@ static int mqttNotify(const char* url, const char* payload, const char* info, bo
     if (mosquitto_connect(mosq, u.host, u.port, 30) != MOSQ_ERR_SUCCESS)
       break;
 
-    if (mosquitto_publish(mosq, &pub.mid, u.topic, strlen(payload), payload, qos, false) != MOSQ_ERR_SUCCESS)
+    if (mosquitto_publish(mosq, &pub.mid, u.topic, strlen(payload), payload, qos, retain) != MOSQ_ERR_SUCCESS)
       break;
 
     //

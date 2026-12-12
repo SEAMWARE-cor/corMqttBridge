@@ -13,7 +13,7 @@ Everything about the delivery is in the Subscription, as NGSI-LD defines it:
 | Where | What |
 |---|---|
 | `endpoint.uri` | `mqtt[s]://[<user>[:<pass>]@]<host>[:<port>]/<topic>[/<subtopic>]*` - default ports 1883 / 8883 |
-| `endpoint.notifierInfo` | `MQTT-QoS` (`0`, `1`, `2` - default `0`) and `MQTT-Version` (`mqtt3.1.1`, `mqtt5.0` - default `mqtt5.0`) |
+| `endpoint.notifierInfo` | `MQTT-QoS` (`0`, `1`, `2` - default `0`), `MQTT-Version` (`mqtt3.1.1`, `mqtt5.0` - default `mqtt5.0`) and `MQTT-Retain` (an extension: `true` publishes with the retain flag - default `false`) |
 | `endpoint.receiverInfo` | copied into the message's `metadata` by the broker |
 
 The message - the `{ "metadata": ..., "body": ... }` envelope - is built by the
