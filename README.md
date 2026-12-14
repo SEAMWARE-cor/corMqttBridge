@@ -45,6 +45,26 @@ URI without the topic, plus the connection's `MQTT-Version`:
 - libmosquitto's threaded loop owns the connection: started in the background,
   reconnecting by itself, every inbound topic subscribed again on reconnect.
 
+## More Bridges - over the broker's API
+
+The file's Bridge (alias `mqtt`) is one server. Another server, or another client
+of the same one, is a Bridge made over the broker's API (`POST
+/ngsi-ld/ex/v1/bridges`, bridge ABI 17): its own connection and Channels, its
+`bridgeOptions` the file's `mqtt.server` member as it is:
+
+```json
+{ "id": "urn:ngsi-ld:ContextBridge:site2", "plugin": "mqtt",
+  "bridgeOptions": { "server": { "uri": "mqtt://site2:1883", "MQTT-Version": "mqtt5.0", "clientId": "coraine-site2" } } }
+```
+
+- `server` is mandatory - a Bridge made over the API is for Channels; one
+  without, or a `uri` with a topic, is refused with the reason.
+- A `clientId` another Bridge of the plugin has on the same server is refused:
+  the server would drop one connection for the other, over and over.
+- A `PATCH` connects anew with the new options - the new connection made first,
+  so options that cannot be used leave the Bridge as it was - and the broker
+  hands the Channels over again. A `DELETE` closes the connection.
+
 The user documentation is coraine's
 [doc/mqtt-bridge.md](https://github.com/SEAMWARE/coraine/blob/main/doc/mqtt-bridge.md).
 
@@ -52,7 +72,10 @@ The user documentation is coraine's
 
 `corBridge` holds it: `BridgeDriver.h` is what this fills in - for notifications
 `notifySchemes` and `notify()` (ABI 10), and for Channels `channelAddInfo`,
-`channelDel` and `publish()`, with `sampleIn()` on the broker's side.
+`channelDel` and `publish()`, with `sampleIn()` on the broker's side; for more
+Bridges `bridgeAdd`, `bridgeUpdate`, `bridgeDel`, `instChannelAdd`,
+`instChannelDel` and `instPublish` (ABI 17), each instance's samples sent with
+its alias.
 
 ## Building
 
