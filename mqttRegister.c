@@ -35,15 +35,15 @@
 // as samples: MQTT 5's no-local subscription option, and for 3.1.1 the last payload published on
 // the topic, dropped once when it echoes.
 //
-// libmosquitto's threaded loop owns the connection - reconnects included, every inbound topic
-// subscribed again on each (re)connect.
+// A connection has a thread of its own (linkServe): it runs libmosquitto's loop and reconnects, every inbound
+// topic subscribed again on each (re)connect.
 //
 #include <stdbool.h>                                  // bool
 #include <stdio.h>                                    // snprintf, fopen, fread
 #include <stdlib.h>                                   // strtol, free
 #include <string.h>                                   // strncmp, strchr, strrchr, strlen, strdup
 #include <strings.h>                                  // strcasecmp
-#include <pthread.h>                                  // pthread_once, pthread_mutex_*
+#include <pthread.h>                                  // pthread_once, pthread_mutex_*, pthread_cond_*, pthread_create, pthread_join
 #include <time.h>                                     // clock_gettime
 
 #include <mosquitto.h>                                // mosquitto_*
@@ -91,7 +91,80 @@ typedef struct MqttUri
 
 // -----------------------------------------------------------------------------
 //
-// uriParse - mqtt[s]://[user[:pass]@]host[:port]/topic
+// uriPartsParse - [user[:pass]@]host[:port]/topic, in uP->buf, cut up in place
+//
+// The host may be an IPv6 address in brackets (RFC 3986 § 3.2.2). A port that is not one is refused: the default
+// port in its place would be another server.
+//
+static bool uriPartsParse(MqttUri* uP)
+{
+  char* slash = strchr(uP->buf, '/');
+  if ((slash == NULL) || (slash[1] == 0))             // no topic
+    return false;
+
+  *slash    = 0;
+  uP->topic = &slash[1];
+
+  char* authority = uP->buf;
+  char* at        = strrchr(authority, '@');          // the last one: a host has none, a password may
+
+  if (at != NULL)
+  {
+    *at      = 0;
+    uP->user = authority;
+
+    char* colon = strchr(authority, ':');
+    if (colon != NULL)
+    {
+      *colon   = 0;
+      uP->pass = &colon[1];
+    }
+
+    authority = &at[1];
+  }
+
+  char* portColon;
+
+  if (authority[0] == '[')
+  {
+    char* bracket = strchr(authority, ']');
+
+    if ((bracket == NULL) || ((bracket[1] != 0) && (bracket[1] != ':')))
+      return false;
+
+    portColon = (bracket[1] == ':') ? &bracket[1] : NULL;
+    *bracket  = 0;
+    ++authority;
+  }
+  else
+    portColon = strchr(authority, ':');
+
+  if (portColon != NULL)
+  {
+    *portColon = 0;
+
+    if (portColon[1] != 0)                            // "host:" is the default port
+    {
+      char* end;
+      long  port = strtol(&portColon[1], &end, 10);
+
+      if ((portColon[1] < '0') || (portColon[1] > '9') || (*end != 0) || (port < 1) || (port > 65535))
+        return false;
+
+      uP->port = (int) port;
+    }
+  }
+
+  uP->host = authority;
+
+  return (uP->host[0] != 0);
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// uriParse - mqtt[s]://[user[:pass]@]host[:port]/topic; false: it is not one, and uP->buf is NULL
 //
 static bool uriParse(const char* uri, MqttUri* uP)
 {
@@ -116,44 +189,12 @@ static bool uriParse(const char* uri, MqttUri* uP)
   if ((uP->buf = strdup(rest)) == NULL)
     return false;
 
-  char* slash = strchr(uP->buf, '/');
-  if ((slash == NULL) || (slash[1] == 0))             // no topic
-    return false;
+  if (uriPartsParse(uP) == true)
+    return true;
 
-  *slash    = 0;
-  uP->topic = &slash[1];
-
-  char* authority = uP->buf;
-  char* at        = strchr(authority, '@');
-
-  if (at != NULL)
-  {
-    *at      = 0;
-    uP->user = authority;
-
-    char* colon = strchr(authority, ':');
-    if (colon != NULL)
-    {
-      *colon   = 0;
-      uP->pass = &colon[1];
-    }
-
-    authority = &at[1];
-  }
-
-  char* portColon = strrchr(authority, ':');
-  if ((portColon != NULL) && (portColon[1] != 0))
-  {
-    *portColon = 0;
-
-    long port = strtol(&portColon[1], NULL, 10);
-    if ((port > 0) && (port < 65536))
-      uP->port = (int) port;
-  }
-
-  uP->host = authority;
-
-  return (uP->host[0] != 0);
+  free(uP->buf);
+  uP->buf = NULL;
+  return false;
 }
 
 
@@ -247,21 +288,31 @@ static int libInit(void)
 // PubState / onPublish - libmosquitto's word that the message has gone: written to the socket (QoS 0),
 // acknowledged (QoS 1, PUBACK), completed (QoS 2, PUBCOMP)
 //
+// An acknowledgement may be a refusal: MQTT 5 has a reason code in it, 0x80 and up for "not taken" (not authorized,
+// quota exceeded, ...). MQTT 3.1.1 has no way to say it.
+//
 typedef struct PubState
 {
   int   mid;
   bool  published;
+  int   refused;                                     // MQTT 5: the server's reason code for not taking it, 0: none
   int   barrierMid;                                  // QoS 0: the UNSUBSCRIBE behind the PUBLISH
   bool  barrierDone;
 } PubState;
 
-static void onPublish(struct mosquitto* mosq, void* obj, int mid)
+static void onPublish(struct mosquitto* mosq, void* obj, int mid, int reasonCode, const mosquitto_property* propsP)
 {
   (void) mosq;
+  (void) propsP;
 
   PubState* psP = (PubState*) obj;
 
-  if ((psP != NULL) && (mid == psP->mid))
+  if (mid != psP->mid)
+    return;
+
+  if (reasonCode >= 0x80)
+    psP->refused = reasonCode;
+  else
     psP->published = true;
 }
 
@@ -271,8 +322,41 @@ static void onUnsubscribe(struct mosquitto* mosq, void* obj, int mid)
 
   PubState* psP = (PubState*) obj;
 
-  if ((psP != NULL) && (mid == psP->barrierMid))
+  if (mid == psP->barrierMid)
     psP->barrierDone = true;
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// nowMs - monotonic milliseconds
+//
+static int64_t nowMs(void)
+{
+  struct timespec ts;
+
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (int64_t) ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// loopUntil - libmosquitto's loop pumped until *doneP (NULL: until the connection is closed), or the time is out
+//
+// By the clock, not by the number of loops: a loop returns as soon as anything has been read or written.
+//
+static void loopUntil(struct mosquitto* mosq, const bool* doneP, const int* refusedP, int timeoutMs)
+{
+  int64_t endMs = nowMs() + timeoutMs;
+
+  while (((doneP == NULL) || ((*doneP == false) && (*refusedP == 0))) && (nowMs() < endMs))
+  {
+    if (mosquitto_loop(mosq, 100, 1) != MOSQ_ERR_SUCCESS)   // MOSQ_ERR_NO_CONN: closed
+      break;
+  }
 }
 
 
@@ -291,7 +375,6 @@ static int mqttNotify(const char* url, const char* payload, const char* info, bo
   if (uriParse(url, &u) == false)
   {
     COR_W("mqtt: notification endpoint '%s' is not mqtt[s]://[user[:pass]@]host[:port]/topic", url);
-    free(u.buf);
     return BRIDGE_BAD_INPUT;
   }
 
@@ -300,7 +383,7 @@ static int mqttNotify(const char* url, const char* payload, const char* info, bo
   bool retain;
   infoSettings(info, &qos, &version, &retain);
 
-  PubState          pub  = { -1, false, -1, false };
+  PubState          pub  = { -1, false, 0, -1, false };
   struct mosquitto* mosq = mosquitto_new(NULL, true, &pub);    // client id generated, clean session
   if (mosq == NULL)
   {
@@ -330,7 +413,7 @@ static int mqttNotify(const char* url, const char* payload, const char* info, bo
       }
     }
 
-    mosquitto_publish_callback_set(mosq, onPublish);
+    mosquitto_publish_v5_callback_set(mosq, onPublish);   // for 3.1.1 too: reason code 0
     mosquitto_unsubscribe_callback_set(mosq, onUnsubscribe);
 
     if (mosquitto_connect(mosq, u.host, u.port, 30) != MOSQ_ERR_SUCCESS)
@@ -344,13 +427,11 @@ static int mqttNotify(const char* url, const char* payload, const char* info, bo
     // socket: over TLS the handshake ends inside the loop, and until it does the PUBLISH waits in the
     // queue with nothing to write (want_write false) - a "flushed" that has sent nothing.
     //
-    for (int msLeft = 5000; (msLeft > 0) && (pub.published == false); msLeft -= 100)
-    {
-      if (mosquitto_loop(mosq, 100, 1) != MOSQ_ERR_SUCCESS)
-        break;
-    }
-
+    loopUntil(mosq, &pub.published, &pub.refused, 5000);
     ok = pub.published;
+
+    if (pub.refused != 0)
+      COR_W("mqtt: %s:%d refused a notification to '%s': %s", u.host, u.port, u.topic, mosquitto_reason_string(pub.refused));
 
     //
     // QoS 0 has no acknowledgement: "gone" is only "written". A disconnect then can lose it - over TLS the
@@ -365,12 +446,7 @@ static int mqttNotify(const char* url, const char* payload, const char* info, bo
 
       if (mosquitto_unsubscribe(mosq, &pub.barrierMid, "$coraine/notify-barrier") == MOSQ_ERR_SUCCESS)
       {
-        for (int msLeft = 5000; (msLeft > 0) && (pub.barrierDone == false); msLeft -= 100)
-        {
-          if (mosquitto_loop(mosq, 100, 1) != MOSQ_ERR_SUCCESS)
-            break;
-        }
-
+        loopUntil(mosq, &pub.barrierDone, &pub.refused, 5000);
         ok = pub.barrierDone;
       }
     }
@@ -380,12 +456,7 @@ static int mqttNotify(const char* url, const char* payload, const char* info, bo
     // queues the packet, and destroying the connection right after it sends nothing
     //
     mosquitto_disconnect(mosq);
-
-    for (int ms = 0; ms < 2000; ms += 100)
-    {
-      if (mosquitto_loop(mosq, 100, 1) != MOSQ_ERR_SUCCESS)   // MOSQ_ERR_NO_CONN: closed
-        break;
-    }
+    loopUntil(mosq, NULL, NULL, 2000);
   } while (0);
 
   mosquitto_destroy(mosq);
@@ -402,6 +473,19 @@ static int mqttNotify(const char* url, const char* payload, const char* info, bo
 
 // -----------------------------------------------------------------------------
 //
+// MqttEcho - MQTT 3.1.1 only: a payload published on a topic the Bridge subscribes to - the server sends it back
+//
+typedef struct MqttEcho
+{
+  struct MqttEcho*  next;
+  int               len;
+  char              payload[];
+} MqttEcho;
+
+
+
+// -----------------------------------------------------------------------------
+//
 // MqttChannel - one topic a Bridge carries
 //
 typedef struct MqttChannel
@@ -409,7 +493,8 @@ typedef struct MqttChannel
   char*                topic;
   BridgeDirection      direction;
   int                  qos;
-  char*                lastPublished;   // 3.1.1 only: dropped once when it echoes back
+  MqttEcho*            echoes;          // published and not back yet, the oldest first
+  int                  echoCount;
   struct MqttChannel*  next;
 } MqttChannel;
 
@@ -417,7 +502,24 @@ typedef struct MqttChannel
 
 // -----------------------------------------------------------------------------
 //
-// MqttConn - a Bridge: one connection and its Channels (under mtx: the broker adds them, libmosquitto's thread
+// MqttLink - one connection: libmosquitto's, and the thread that serves it
+//
+typedef struct MqttLink
+{
+  struct mosquitto*  mosq;
+  struct MqttConn*   cnP;              // the Bridge it is made for
+  pthread_t          thread;
+  int                attempts;         // connects since the last one that worked; the thread's own
+  bool               stop;             // under mutex
+  pthread_mutex_t    mutex;
+  pthread_cond_t     cond;             // stop is set
+} MqttLink;
+
+
+
+// -----------------------------------------------------------------------------
+//
+// MqttConn - a Bridge: one connection and its Channels (under mtx: the broker adds them, the connection's thread
 // reads them)
 //
 // The plugin's own Bridge - the configuration file's, alias "mqtt" - is fileConn. A Bridge made over the broker's
@@ -426,7 +528,7 @@ typedef struct MqttChannel
 typedef struct MqttConn
 {
   char*               alias;           // the bridgeName of its upcalls
-  struct mosquitto*   conn;            // NULL: no server
+  MqttLink*           linkP;           // NULL: no server
   int                 version;
   char                serverDesc[256]; // host:port, for the log - never the credentials
   char                clientId[128];   // "" - libmosquitto makes one
@@ -457,6 +559,90 @@ static int64_t nowNs(void)
 
 // -----------------------------------------------------------------------------
 //
+// echoesDrop - the n oldest payloads that are expected back, forgotten; under the MqttConn's mtx
+//
+static void echoesDrop(MqttChannel* cP, int n)
+{
+  for (; n > 0; n--)
+  {
+    MqttEcho* eP = cP->echoes;
+
+    cP->echoes     = eP->next;
+    cP->echoCount -= 1;
+    free(eP);
+  }
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// echoAdd - a payload has been published on a topic that brings it back; under the MqttConn's mtx
+//
+// Of more than 1000 the oldest is forgotten: a server that does not send them back does not cost memory without end.
+//
+static void echoAdd(MqttChannel* cP, const char* payload, int len)
+{
+  MqttEcho*  eP    = malloc(sizeof(MqttEcho) + len);
+  MqttEcho** lastP = &cP->echoes;
+
+  if (eP == NULL)
+    return;
+
+  eP->next = NULL;
+  eP->len  = len;
+  memcpy(eP->payload, payload, len);
+
+  while (*lastP != NULL)
+    lastP = &(*lastP)->next;
+
+  *lastP         = eP;
+  cP->echoCount += 1;
+
+  if (cP->echoCount > 1000)
+    echoesDrop(cP, 1);
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// echoTake - is this message one the Bridge published? Then it is forgotten, and those published before it: the server
+// keeps the order of a topic, so they are not coming any more. Under the MqttConn's mtx
+//
+static bool echoTake(MqttChannel* cP, const char* payload, int len)
+{
+  int n = 1;
+
+  for (MqttEcho* eP = cP->echoes; eP != NULL; eP = eP->next, n++)
+  {
+    if ((eP->len == len) && (memcmp(eP->payload, payload, len) == 0))
+    {
+      echoesDrop(cP, n);
+      return true;
+    }
+  }
+
+  return false;
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// channelFree -
+//
+static void channelFree(MqttChannel* cP)
+{
+  echoesDrop(cP, cP->echoCount);
+  free(cP->topic);
+  free(cP);
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
 // channelFind - under cnP->mtx
 //
 static MqttChannel* channelFind(MqttConn* cnP, const char* topic)
@@ -478,11 +664,11 @@ static MqttChannel* channelFind(MqttConn* cnP, const char* topic)
 //
 static void channelSubscribe(MqttConn* cnP, MqttChannel* cP)
 {
-  if ((cnP->conn == NULL) || (cP->direction == BridgeDirectionOut))
+  if (cP->direction == BridgeDirectionOut)
     return;
 
-  int rc = (cnP->version == MQTT_PROTOCOL_V5) ? mosquitto_subscribe_v5(cnP->conn, NULL, cP->topic, cP->qos, MQTT_SUB_OPT_NO_LOCAL, NULL)
-                                              : mosquitto_subscribe(cnP->conn, NULL, cP->topic, cP->qos);
+  int rc = (cnP->version == MQTT_PROTOCOL_V5) ? mosquitto_subscribe_v5(cnP->linkP->mosq, NULL, cP->topic, cP->qos, MQTT_SUB_OPT_NO_LOCAL, NULL)
+                                              : mosquitto_subscribe(cnP->linkP->mosq, NULL, cP->topic, cP->qos);
 
   if ((rc != MOSQ_ERR_SUCCESS) && (rc != MOSQ_ERR_NO_CONN))   // not connected yet: onConnect subscribes it
     COR_W("mqtt '%s': cannot subscribe to '%s': %s", cnP->alias, cP->topic, mosquitto_strerror(rc));
@@ -492,23 +678,28 @@ static void channelSubscribe(MqttConn* cnP, MqttChannel* cP)
 
 // -----------------------------------------------------------------------------
 //
-// onConnect - libmosquitto's thread: (re)connected - every inbound topic is subscribed again
+// onConnect - the connection's thread: (re)connected - every inbound topic is subscribed again
 //
 static void onConnect(struct mosquitto* mosq, void* userdata, int rc)
 {
-  MqttConn* cnP = (MqttConn*) userdata;
+  MqttLink* linkP = (MqttLink*) userdata;
+  MqttConn* cnP   = linkP->cnP;
+
+  (void) mosq;
 
   if (rc != 0)
   {
-    COR_W("mqtt '%s': %s refused the connection: %s", cnP->alias, cnP->serverDesc, mosquitto_connack_string(rc));
+    COR_W("mqtt '%s': %s refused the connection: %s", cnP->alias, cnP->serverDesc,
+          (cnP->version == MQTT_PROTOCOL_V5) ? mosquitto_reason_string(rc) : mosquitto_connack_string(rc));
     return;
   }
 
-  COR_V("mqtt '%s': connected to %s", cnP->alias, cnP->serverDesc);
+  linkP->attempts = 0;
 
   pthread_mutex_lock(&cnP->mtx);
-  if (cnP->conn == mosq)                              // not a rebuild's new connection before it is swapped in
+  if (cnP->linkP == linkP)                            // not a rebuild's new connection before it is swapped in
   {
+    COR_V("mqtt '%s': connected to %s", cnP->alias, cnP->serverDesc);
     for (MqttChannel* cP = cnP->channels; cP != NULL; cP = cP->next)
       channelSubscribe(cnP, cP);
   }
@@ -519,45 +710,65 @@ static void onConnect(struct mosquitto* mosq, void* userdata, int rc)
 
 // -----------------------------------------------------------------------------
 //
-// onDisconnect - libmosquitto's thread: it reconnects by itself (mosquitto_reconnect_delay_set)
+// onDisconnect - the connection's thread: linkServe reconnects
 //
 static void onDisconnect(struct mosquitto* mosq, void* userdata, int rc)
 {
-  MqttConn* cnP = (MqttConn*) userdata;
+  MqttLink* linkP = (MqttLink*) userdata;
+  MqttConn* cnP   = linkP->cnP;
 
   (void) mosq;
 
   if (rc != 0)
     COR_W("mqtt '%s': lost the connection to %s - reconnecting", cnP->alias, cnP->serverDesc);
+
+  //
+  // What was published with QoS 0 and is not back yet is lost with the subscription; the rest is sent again
+  //
+  pthread_mutex_lock(&cnP->mtx);
+  for (MqttChannel* cP = (cnP->linkP == linkP) ? cnP->channels : NULL; cP != NULL; cP = cP->next)
+  {
+    if (cP->qos == 0)
+      echoesDrop(cP, cP->echoCount);
+  }
+  pthread_mutex_unlock(&cnP->mtx);
 }
 
 
 
 // -----------------------------------------------------------------------------
 //
-// jsonOf - a payload as JSON text: as it is when it parses, else a JSON string; malloc'd
+// jsonOf - a payload as JSON text: as it is when it parses, else a JSON string; malloc'd. NULL: out of memory
 //
 static char* jsonOf(const char* payload, int len)
 {
-  char* text = malloc(len + 1);
-  if (text == NULL)
-    return NULL;
+  char* text  = malloc(len + 1);
+  char* probe = malloc(len + 1);
 
-  memcpy(text, payload, len);
+  if ((text == NULL) || (probe == NULL))
+  {
+    free(text);
+    free(probe);
+    return NULL;
+  }
+
+  if (len > 0)                                        // an empty message has no payload pointer
+    memcpy(text, payload, len);
   text[len] = 0;
+  memcpy(probe, text, len + 1);
 
   //
-  // corJsonParse works in place, on a copy, and the answer is only "does it parse"
+  // corJsonParse works in place, on a copy, and the answer is only "does it parse". It stops at a NUL: with one
+  // in the payload it would answer for what is before it
   //
   CorAlloc ka;
   CorJson  cj;
   char     buf[8192];
-  char*    probe = strdup(text);
   bool     isJson;
 
   corAllocBufferInit(&ka, buf, sizeof(buf), 8192, NULL, "mqtt payload");
   corJsonCreate(&cj, &ka);
-  isJson = (probe != NULL) && (len > 0) && (corJsonParse(&cj, probe) != NULL);
+  isJson = (memchr(text, 0, len) == NULL) && (corJsonParse(&cj, probe) != NULL);
   corAllocBufferReset(&ka, false);
   free(probe);
 
@@ -600,16 +811,19 @@ static char* jsonOf(const char* payload, int len)
 
 // -----------------------------------------------------------------------------
 //
-// onMessage - libmosquitto's thread: a message on a topic of ours becomes a sample of the Bridge's
+// onMessage - the connection's thread: a message on a topic of ours becomes a sample of the Bridge's
 //
 static void onMessage(struct mosquitto* mosq, void* userdata, const struct mosquitto_message* msgP)
 {
-  MqttConn* cnP   = (MqttConn*) userdata;
+  MqttLink* linkP = (MqttLink*) userdata;
+  MqttConn* cnP   = linkP->cnP;
   bool      echo  = false;
   bool      known = false;
 
+  (void) mosq;
+
   pthread_mutex_lock(&cnP->mtx);
-  MqttChannel* cP = (cnP->conn == mosq) ? channelFind(cnP, msgP->topic) : NULL;   // a connection being replaced: nothing
+  MqttChannel* cP = (cnP->linkP == linkP) ? channelFind(cnP, msgP->topic) : NULL;   // a connection being replaced: nothing
   if ((cP != NULL) && (cP->direction != BridgeDirectionOut))
   {
     known = true;
@@ -617,13 +831,7 @@ static void onMessage(struct mosquitto* mosq, void* userdata, const struct mosqu
     //
     // 3.1.1 has no no-local option: what this plugin published on the topic comes back, once
     //
-    if ((cP->lastPublished != NULL) && ((int) strlen(cP->lastPublished) == msgP->payloadlen) &&
-        (memcmp(cP->lastPublished, msgP->payload, msgP->payloadlen) == 0))
-    {
-      echo = true;
-      free(cP->lastPublished);
-      cP->lastPublished = NULL;
-    }
+    echo = echoTake(cP, (const char*) msgP->payload, msgP->payloadlen);
   }
   pthread_mutex_unlock(&cnP->mtx);
 
@@ -786,146 +994,213 @@ static bool serverConfig(const char* configFile, MqttUri* uP, char* clientId, in
 
 // -----------------------------------------------------------------------------
 //
-// connectionNew - a connection for a Bridge, handed to libmosquitto's own thread; NULL with why
+// linkServe - a connection's thread: libmosquitto's loop, and a new attempt when there is no connection - after 1 s, then
+//             2, 4, ... up to 30
 //
-// connect_async: the broker's startup does not wait for, or fail on, an MQTT server that is not up
-// yet - the loop keeps trying, and the Channels are subscribed when it answers. Its callbacks get the
-// Bridge (userdata); until it is the Bridge's conn they leave the Channels alone.
+// Not libmosquitto's own thread (mosquitto_loop_start): it never starts to try when the first attempt has failed - a
+// server that came up after the broker was never connected to - and ends for good on some errors, a TLS handshake that
+// failed one of them (libmosquitto 2.0.22).
 //
-static struct mosquitto* connectionNew(MqttConn* cnP, MqttUri* uP, const char* clientId, int version, bool tlsInsecure, char* why, int whySize)
+static void* linkServe(void* vP)
 {
-  struct mosquitto* mosq = mosquitto_new((clientId[0] != 0) ? clientId : NULL, true, cnP);
+  MqttLink* linkP = (MqttLink*) vP;
+  int64_t   endMs = 0;                                // the time linkClose's DISCONNECT has to get out
 
-  if (mosq == NULL)
+  while (true)
   {
-    snprintf(why, whySize, "cannot make an MQTT client");
-    return NULL;
-  }
+    int rc = mosquitto_loop(linkP->mosq, 1000, 1);    // returns at once when a publish or a disconnect is queued
 
-  mosquitto_int_option(mosq, MOSQ_OPT_PROTOCOL_VERSION, version);
-  if (uP->user != NULL)
-    mosquitto_username_pw_set(mosq, uP->user, uP->pass);
+    pthread_mutex_lock(&linkP->mutex);
 
-  if (uP->tls == true)
-  {
-    mosquitto_tls_set(mosq, NULL, "/etc/ssl/certs", NULL, NULL, NULL);
-    if (tlsInsecure == true)
+    if ((linkP->stop == false) && (rc != MOSQ_ERR_SUCCESS))
     {
-      mosquitto_tls_opts_set(mosq, 0, NULL, NULL);
-      mosquitto_tls_insecure_set(mosq, true);
+      struct timespec until;
+      int             delay = (linkP->attempts < 5) ? 1 << linkP->attempts : 30;
+
+      clock_gettime(CLOCK_REALTIME, &until);
+      until.tv_sec    += delay;
+      linkP->attempts += 1;
+
+      int waited = 0;
+      while ((linkP->stop == false) && (waited == 0))
+        waited = pthread_cond_timedwait(&linkP->cond, &linkP->mutex, &until);
+
+      if (linkP->stop == false)
+      {
+        pthread_mutex_unlock(&linkP->mutex);
+        mosquitto_reconnect_async(linkP->mosq);       // failed: the next loop says so
+        continue;
+      }
     }
+
+    bool stop = linkP->stop;
+    pthread_mutex_unlock(&linkP->mutex);
+
+    if (stop == false)
+      continue;
+
+    if (endMs == 0)
+      endMs = nowMs() + 2000;
+
+    if ((rc != MOSQ_ERR_SUCCESS) || (nowMs() >= endMs))   // MOSQ_ERR_NO_CONN: closed
+      return NULL;
   }
-
-  mosquitto_connect_callback_set(mosq, onConnect);
-  mosquitto_disconnect_callback_set(mosq, onDisconnect);
-  mosquitto_message_callback_set(mosq, onMessage);
-  mosquitto_reconnect_delay_set(mosq, 1, 30, true);
-
-  int rc = mosquitto_connect_async(mosq, uP->host, uP->port, 30);
-  if ((rc != MOSQ_ERR_SUCCESS) && (rc != MOSQ_ERR_ERRNO))   // ERRNO: not up yet - the loop retries
-  {
-    snprintf(why, whySize, "cannot connect to %s:%d: %s", uP->host, uP->port, mosquitto_strerror(rc));
-    mosquitto_destroy(mosq);
-    return NULL;
-  }
-
-  return mosq;
 }
 
 
 
 // -----------------------------------------------------------------------------
 //
-// connectionInstall - a new connection becomes the Bridge's, and its thread starts; the one it replaces, if any,
-// is stopped after - its Channels with it (the Bridge carries none after a rebuild). BRIDGE_OK, or why
+// linkFree - a connection without a thread, gone
 //
-static int connectionInstall(MqttConn* cnP, struct mosquitto* mosq, MqttUri* uP, const char* clientId, int version, char* why, int whySize)
+static void linkFree(MqttLink* linkP)
+{
+  mosquitto_destroy(linkP->mosq);
+  pthread_cond_destroy(&linkP->cond);
+  pthread_mutex_destroy(&linkP->mutex);
+  free(linkP);
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// linkClose - a connection closed and gone; returns once its thread - the one calling sampleIn - is gone
+//
+static void linkClose(MqttLink* linkP)
+{
+  mosquitto_disconnect(linkP->mosq);
+
+  pthread_mutex_lock(&linkP->mutex);
+  linkP->stop = true;
+  pthread_cond_signal(&linkP->cond);
+  pthread_mutex_unlock(&linkP->mutex);
+
+  pthread_join(linkP->thread, NULL);
+  linkFree(linkP);
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// linkNew - a connection for a Bridge, with its thread; NULL with why
+//
+// connect_async: the broker's startup does not wait for, or fail on, an MQTT server that is not up
+// yet - the thread keeps trying, and the Channels are subscribed when it answers. Its callbacks get the
+// connection (userdata); until it is the Bridge's they leave the Channels alone.
+//
+// A host name without an address is a server that is not up yet too, for the file's Bridge (a container's name exists
+// when it has started). Over the API it is refused: somebody is there to read why.
+//
+static MqttLink* linkNew(MqttConn* cnP, MqttUri* uP, const char* clientId, int version, char* why, int whySize)
+{
+  MqttLink* linkP = calloc(1, sizeof(MqttLink));
+
+  if (linkP == NULL)
+  {
+    snprintf(why, whySize, "out of memory");
+    return NULL;
+  }
+
+  linkP->cnP = cnP;
+  pthread_mutex_init(&linkP->mutex, NULL);
+  pthread_cond_init(&linkP->cond, NULL);
+
+  struct mosquitto* mosq = mosquitto_new((clientId[0] != 0) ? clientId : NULL, true, linkP);
+
+  linkP->mosq = mosq;
+  if (mosq == NULL)
+  {
+    snprintf(why, whySize, "cannot make an MQTT client");
+    linkFree(linkP);
+    return NULL;
+  }
+
+  mosquitto_threaded_set(mosq, true);                 // published on by the broker's threads, served by linkServe
+  mosquitto_int_option(mosq, MOSQ_OPT_PROTOCOL_VERSION, version);
+  if (uP->user != NULL)
+    mosquitto_username_pw_set(mosq, uP->user, uP->pass);
+
+  if (uP->tls == true)
+    mosquitto_tls_set(mosq, NULL, "/etc/ssl/certs", NULL, NULL, NULL);
+
+  mosquitto_connect_callback_set(mosq, onConnect);
+  mosquitto_disconnect_callback_set(mosq, onDisconnect);
+  mosquitto_message_callback_set(mosq, onMessage);
+
+  int rc = mosquitto_connect_async(mosq, uP->host, uP->port, 30);
+  if ((rc == MOSQ_ERR_EAI) && (cnP == &fileConn))
+    COR_W("mqtt '%s': no address for %s yet - trying again", cnP->alias, uP->host);
+  else if ((rc != MOSQ_ERR_SUCCESS) && (rc != MOSQ_ERR_ERRNO))   // ERRNO: not up yet - the thread retries
+  {
+    snprintf(why, whySize, "cannot connect to %s:%d: %s", uP->host, uP->port, mosquitto_strerror(rc));
+    linkFree(linkP);
+    return NULL;
+  }
+
+  if (pthread_create(&linkP->thread, NULL, linkServe, linkP) != 0)
+  {
+    snprintf(why, whySize, "cannot start the connection's thread");
+    linkFree(linkP);
+    return NULL;
+  }
+
+  return linkP;
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// linkInstall - a new connection becomes the Bridge's (NULL: none does); the one it replaces, if any, is closed after,
+// its Channels with it - the Bridge carries none after a rebuild
+//
+static void linkInstall(MqttConn* cnP, MqttLink* linkP, MqttUri* uP, const char* clientId, int version)
 {
   pthread_mutex_lock(&cnP->mtx);
 
-  struct mosquitto* oldP     = cnP->conn;
-  MqttChannel*      channels = cnP->channels;
+  MqttLink*    oldP     = cnP->linkP;
+  MqttChannel* channels = cnP->channels;
 
-  cnP->conn     = mosq;
-  cnP->version  = version;
+  cnP->linkP    = linkP;
   cnP->channels = NULL;
-  snprintf(cnP->serverDesc, sizeof(cnP->serverDesc), "%s:%d", uP->host, uP->port);
-  snprintf(cnP->clientId,   sizeof(cnP->clientId),   "%s", clientId);
+
+  if (linkP != NULL)
+  {
+    cnP->version = version;
+    snprintf(cnP->serverDesc, sizeof(cnP->serverDesc), "%s:%d", uP->host, uP->port);
+    snprintf(cnP->clientId,   sizeof(cnP->clientId),   "%s", clientId);
+    COR_V("mqtt '%s': connection to %s (MQTT %s)", cnP->alias, cnP->serverDesc, (version == MQTT_PROTOCOL_V5) ? "5.0" : "3.1.1");
+  }
 
   pthread_mutex_unlock(&cnP->mtx);
 
   if (oldP != NULL)
-  {
-    mosquitto_disconnect(oldP);
-    mosquitto_loop_stop(oldP, false);                 // its thread - the one calling sampleIn - is gone after this
-    mosquitto_destroy(oldP);
-  }
+    linkClose(oldP);
 
   while (channels != NULL)
   {
     MqttChannel* cP = channels;
 
     channels = cP->next;
-    free(cP->lastPublished);
-    free(cP->topic);
-    free(cP);
+    channelFree(cP);
   }
-
-  if (mosquitto_loop_start(mosq) != MOSQ_ERR_SUCCESS)
-  {
-    snprintf(why, whySize, "cannot start libmosquitto's thread");
-    return BRIDGE_ERR;
-  }
-
-  COR_V("mqtt '%s': connection to %s (MQTT %s)", cnP->alias, cnP->serverDesc, (version == MQTT_PROTOCOL_V5) ? "5.0" : "3.1.1");
-  return BRIDGE_OK;
 }
 
 
 
 // -----------------------------------------------------------------------------
 //
-// connectionClose - a Bridge's connection and Channels gone
+// channelInfoQos - MQTT-QoS out of a Channel's channelInfo: BRIDGE_OK, or BRIDGE_BAD_INPUT for a key or a value that
+// does not fit and BRIDGE_ERR for no memory - and why
 //
-static void connectionClose(MqttConn* cnP)
-{
-  pthread_mutex_lock(&cnP->mtx);
-  struct mosquitto* mosq = cnP->conn;
-  pthread_mutex_unlock(&cnP->mtx);
-
-  if (mosq != NULL)
-  {
-    mosquitto_disconnect(mosq);
-    mosquitto_loop_stop(mosq, false);   // returns once libmosquitto's thread - the one calling sampleIn - is gone
-    mosquitto_destroy(mosq);
-  }
-
-  pthread_mutex_lock(&cnP->mtx);
-  cnP->conn = NULL;
-  while (cnP->channels != NULL)
-  {
-    MqttChannel* cP = cnP->channels;
-
-    cnP->channels = cP->next;
-    free(cP->lastPublished);
-    free(cP->topic);
-    free(cP);
-  }
-  pthread_mutex_unlock(&cnP->mtx);
-}
-
-
-
-// -----------------------------------------------------------------------------
-//
-// channelInfoQos - MQTT-QoS out of a Channel's channelInfo; false on a key or a value that does not fit
-//
-static bool channelInfoQos(const char* info, int* qosP, const char** whyP)
+static int channelInfoQos(const char* info, int* qosP, const char** whyP)
 {
   *qosP = 0;
 
   if (info == NULL)
-    return true;
+    return BRIDGE_OK;
 
   CorAlloc ka;
   CorJson  cj;
@@ -934,13 +1209,17 @@ static bool channelInfoQos(const char* info, int* qosP, const char** whyP)
   bool     ok;
 
   if (text == NULL)
-    return false;
+  {
+    *whyP = "out of memory";
+    return BRIDGE_ERR;
+  }
 
   corAllocBufferInit(&ka, buf, sizeof(buf), 4096, NULL, "mqtt channelInfo");
   corJsonCreate(&cj, &ka);
 
   CorNode* arrayP = corJsonParse(&cj, text);
-  ok = (arrayP != NULL) && (arrayP->type == CorArray);
+  ok    = (arrayP != NULL) && (arrayP->type == CorArray);
+  *whyP = "channelInfo is not an array of {key, value}";
 
   for (CorNode* pairP = (ok == true) ? arrayP->value.head : NULL; (pairP != NULL) && (ok == true); pairP = pairP->next)
   {
@@ -966,7 +1245,7 @@ static bool channelInfoQos(const char* info, int* qosP, const char** whyP)
 
   corAllocBufferReset(&ka, false);
   free(text);
-  return ok;
+  return (ok == true) ? BRIDGE_OK : BRIDGE_BAD_INPUT;
 }
 
 
@@ -986,7 +1265,7 @@ static int connChannelAdd(MqttConn* cnP, const char* endpoint, BridgeChannelKind
     return BRIDGE_UNSUPPORTED;
   }
 
-  if (cnP->conn == NULL)
+  if (cnP->linkP == NULL)
   {
     COR_E("mqtt '%s': '%s': this Bridge has no server - set mqtt.server.uri in the bridge configuration", cnP->alias, endpoint);
     return BRIDGE_BAD_INPUT;
@@ -998,10 +1277,11 @@ static int connChannelAdd(MqttConn* cnP, const char* endpoint, BridgeChannelKind
     return BRIDGE_BAD_INPUT;
   }
 
-  if (channelInfoQos(info, &qos, &why) == false)
+  int r = channelInfoQos(info, &qos, &why);
+  if (r != BRIDGE_OK)
   {
-    COR_E("mqtt '%s': '%s': %s", cnP->alias, endpoint, (why != NULL) ? why : "channelInfo is not an array of {key, value}");
-    return BRIDGE_BAD_INPUT;
+    COR_E("mqtt '%s': '%s': %s", cnP->alias, endpoint, why);
+    return r;
   }
 
   pthread_mutex_lock(&cnP->mtx);
@@ -1048,13 +1328,11 @@ static int connChannelDel(MqttConn* cnP, const char* endpoint)
       continue;
 
     *prevPP = cP->next;
-    if ((cnP->conn != NULL) && (cP->direction != BridgeDirectionOut))
-      mosquitto_unsubscribe(cnP->conn, NULL, cP->topic);
+    if (cP->direction != BridgeDirectionOut)
+      mosquitto_unsubscribe(cnP->linkP->mosq, NULL, cP->topic);
 
     pthread_mutex_unlock(&cnP->mtx);
-    free(cP->lastPublished);
-    free(cP->topic);
-    free(cP);
+    channelFree(cP);
     return BRIDGE_OK;
   }
 
@@ -1068,26 +1346,29 @@ static int connChannelDel(MqttConn* cnP, const char* endpoint)
 //
 // connPublish - an attribute of a Bridge's Channel was written: publish it on the topic
 //
-// Does not block: libmosquitto queues it for its own thread, which sends it when connected.
+// Does not block: libmosquitto queues it for the connection's thread, which sends it when connected.
 //
 static int connPublish(MqttConn* cnP, const char* endpoint, const char* json)
 {
   pthread_mutex_lock(&cnP->mtx);
 
   MqttChannel* cP = channelFind(cnP, endpoint);
-  if ((cP == NULL) || (cP->direction == BridgeDirectionIn) || (cnP->conn == NULL))
+  if ((cP == NULL) || (cP->direction == BridgeDirectionIn))
   {
     pthread_mutex_unlock(&cnP->mtx);
     return BRIDGE_NOT_FOUND;
   }
 
-  if ((cnP->version != MQTT_PROTOCOL_V5) && (cP->direction == BridgeDirectionBoth))
-  {
-    free(cP->lastPublished);
-    cP->lastPublished = strdup(json);
-  }
+  int len = strlen(json);
+  int rc  = mosquitto_publish(cnP->linkP->mosq, NULL, cP->topic, len, json, cP->qos, false);
 
-  int rc = mosquitto_publish(cnP->conn, NULL, cP->topic, strlen(json), json, cP->qos, false);
+  //
+  // Its echo waits for the lock (onMessage). One that was not published has none: remembered, it would be taken for
+  // the next message of a device with the same value
+  //
+  if ((rc == MOSQ_ERR_SUCCESS) && (cnP->version != MQTT_PROTOCOL_V5) && (cP->direction == BridgeDirectionBoth))
+    echoAdd(cP, json, len);
+
   pthread_mutex_unlock(&cnP->mtx);
 
   if (rc != MOSQ_ERR_SUCCESS)
@@ -1181,7 +1462,7 @@ static bool clientIdTaken(MqttConn* selfP, MqttUri* uP, const char* clientId)
 
   snprintf(desc, sizeof(desc), "%s:%d", uP->host, uP->port);
 
-  bool taken = ((&fileConn != selfP) && (fileConn.conn != NULL) && (strcmp(fileConn.serverDesc, desc) == 0) && (strcmp(fileConn.clientId, clientId) == 0));
+  bool taken = ((&fileConn != selfP) && (fileConn.linkP != NULL) && (strcmp(fileConn.serverDesc, desc) == 0) && (strcmp(fileConn.clientId, clientId) == 0));
 
   pthread_mutex_lock(&instanceMutex);
   for (MqttConn* cnP = instances; (cnP != NULL) && (taken == false); cnP = cnP->next)
@@ -1224,24 +1505,25 @@ static int mqttBridgeAdd(const char* alias, const char* configJson, void** insta
   {
     free(cnP);
     free(u.buf);
+    snprintf(errBuf, errBufLen, "out of memory");
     return BRIDGE_ERR;
   }
 
   pthread_mutex_init(&cnP->mtx, NULL);
 
-  struct mosquitto* mosq = connectionNew(cnP, &u, clientId, version, false, errBuf, errBufLen);
-  int               r    = (mosq != NULL) ? connectionInstall(cnP, mosq, &u, clientId, version, errBuf, errBufLen) : BRIDGE_ERR;
+  MqttLink* linkP = linkNew(cnP, &u, clientId, version, errBuf, errBufLen);
 
-  free(u.buf);
-
-  if (r != BRIDGE_OK)
+  if (linkP == NULL)
   {
-    connectionClose(cnP);
+    free(u.buf);
     pthread_mutex_destroy(&cnP->mtx);
     free(cnP->alias);
     free(cnP);
-    return r;
+    return BRIDGE_ERR;
   }
+
+  linkInstall(cnP, linkP, &u, clientId, version);
+  free(u.buf);
 
   pthread_mutex_lock(&instanceMutex);
   cnP->next = instances;
@@ -1278,18 +1560,13 @@ static int mqttBridgeUpdate(void* instanceP, const char* configJson, char* errBu
     return BRIDGE_BAD_INPUT;
   }
 
-  struct mosquitto* mosq = connectionNew(cnP, &u, clientId, version, false, errBuf, errBufLen);
+  MqttLink* linkP = linkNew(cnP, &u, clientId, version, errBuf, errBufLen);
 
-  if (mosq == NULL)
-  {
-    free(u.buf);
-    return BRIDGE_ERR;
-  }
-
-  int r = connectionInstall(cnP, mosq, &u, clientId, version, errBuf, errBufLen);
+  if (linkP != NULL)
+    linkInstall(cnP, linkP, &u, clientId, version);
 
   free(u.buf);
-  return r;
+  return (linkP != NULL) ? BRIDGE_OK : BRIDGE_ERR;
 }
 
 
@@ -1313,7 +1590,7 @@ static void mqttBridgeDel(void* instanceP)
   }
   pthread_mutex_unlock(&instanceMutex);
 
-  connectionClose(cnP);
+  linkInstall(cnP, NULL, NULL, NULL, 0);
   pthread_mutex_destroy(&cnP->mtx);
   free(cnP->alias);
   free(cnP);
@@ -1381,14 +1658,15 @@ static int mqttInit(const char* configFile, const BridgeBroker* _brokerP)
     return BRIDGE_ERR;
   }
 
-  struct mosquitto* mosq = connectionNew(&fileConn, &u, clientId, version, false, why, sizeof(why));
-  int               r    = (mosq != NULL) ? connectionInstall(&fileConn, mosq, &u, clientId, version, why, sizeof(why)) : BRIDGE_ERR;
+  MqttLink* linkP = linkNew(&fileConn, &u, clientId, version, why, sizeof(why));
 
-  if (r != BRIDGE_OK)
+  if (linkP != NULL)
+    linkInstall(&fileConn, linkP, &u, clientId, version);
+  else
     COR_E("mqtt: %s", why);
 
   free(u.buf);
-  return r;
+  return (linkP != NULL) ? BRIDGE_OK : BRIDGE_ERR;
 }
 
 
@@ -1399,7 +1677,7 @@ static int mqttInit(const char* configFile, const BridgeBroker* _brokerP)
 //
 static void mqttClose(void)
 {
-  connectionClose(&fileConn);
+  linkInstall(&fileConn, NULL, NULL, NULL, 0);
 
   if (libInitResult == 0)
     mosquitto_lib_cleanup();

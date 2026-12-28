@@ -12,13 +12,18 @@ Everything about the delivery is in the Subscription, as NGSI-LD defines it:
 
 | Where | What |
 |---|---|
-| `endpoint.uri` | `mqtt[s]://[<user>[:<pass>]@]<host>[:<port>]/<topic>[/<subtopic>]*` - default ports 1883 / 8883 |
+| `endpoint.uri` | `mqtt[s]://[<user>[:<pass>]@]<host>[:<port>]/<topic>[/<subtopic>]*` - default ports 1883 / 8883; an IPv6 address in brackets |
 | `endpoint.notifierInfo` | `MQTT-QoS` (`0`, `1`, `2` - default `0`), `MQTT-Version` (`mqtt3.1.1`, `mqtt5.0` - default `mqtt5.0`) and `MQTT-Retain` (an extension: `true` publishes with the retain flag - default `false`) |
 | `endpoint.receiverInfo` | copied into the message's `metadata` by the broker |
 
 The message - the `{ "metadata": ..., "body": ... }` envelope - is built by the
 broker; this plugin sends it as it is given. With `--insecureNotif`, an `mqtts://`
 endpoint's self-signed certificate is accepted.
+
+A notification is delivered when the server says so: with QoS 1 and 2 by its
+acknowledgement - an MQTT 5 server that acknowledges with a refusal (a topic the
+user may not write) has not taken it, and the notification has failed. MQTT 3.1.1
+cannot say that.
 
 Without `--bridges mqtt`, the broker refuses such a Subscription when it is
 created or updated, rather than accepting it and failing every notification.
@@ -41,9 +46,11 @@ URI without the topic, plus the connection's `MQTT-Version`:
 - `channelInfo` uses `notifierInfo`'s vocabulary: `MQTT-QoS`.
 - A JSON payload is the value as it is; anything else becomes a JSON string.
 - The bridge's own publications do not come back as samples (MQTT 5 *no local*;
-  on 3.1.1 the last payload published is dropped once when it echoes).
-- libmosquitto's threaded loop owns the connection: started in the background,
-  reconnecting by itself, every inbound topic subscribed again on reconnect.
+  on 3.1.1 the payloads published are remembered, and each is dropped once when it
+  comes back).
+- The connection has a thread of its own: a server that is not there - at the
+  broker's start, or later - is tried again after 1 s, then 2, 4, ... 30 at most,
+  and every inbound topic is subscribed again on each connect.
 
 ## More Bridges - over the broker's API
 
@@ -87,5 +94,24 @@ Needs libmosquitto (Debian/Ubuntu: `libmosquitto-dev`).
     make contract         # does it still satisfy BridgeDriver.h?
 
 The sibling cor repos are expected beside this one (`COR_LIBS ?= ..`); the
-corLibs umbrella clones and builds it with the rest. Its tests live in coraine:
-a bridge is tested through the broker that loads it.
+corLibs umbrella clones and builds it with the rest.
+
+## Testing
+
+    make unit            # the unit tests: no broker, no MQTT server - test/unitTests/
+    make unit-san        # ... under the address and undefined-behaviour sanitizers
+    make unit-valgrind   # ... under valgrind
+    make test            # the functional tests: a broker with this plugin, and a mosquitto
+    make coverage        # both, and the lines that they ran
+
+The unit tests register and drive the plugin as the broker does, with corBridge's
+`bridgeTestBroker` on the broker's side and `fakeMosquitto.c` in libmosquitto's
+place: every call is written down, and the test says what the server says, and when.
+Together with the functional tests they reach every line; keep it so.
+
+The functional tests (`test/funcTests/cases/*.test`, run by corTest) start `coraine`
+from `PATH` on port 19151 with ramDB - no database server - and a `mosquitto` of
+their own on 19152 (TLS on 19252); `tools/mqttPeer.c`, compiled by the tests, plays
+the devices and the subscribers. `MQTT_BROKER`, `MQTT_PORT`, `MQTT_SERVER_PORT` and
+`MQTT_TEST_DIR` override; the logs are in `/tmp/mqtt-bridge-test`. coraine's own suite
+has tests of this bridge too (`bridge_mqtt*`, `subscription_*mqtt*`).
