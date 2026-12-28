@@ -45,6 +45,9 @@
 #include <strings.h>                                  // strcasecmp
 #include <pthread.h>                                  // pthread_once, pthread_mutex_*, pthread_cond_*, pthread_create, pthread_join
 #include <time.h>                                     // clock_gettime
+#include <poll.h>                                     // poll
+#include <unistd.h>                                   // close
+#include <sys/eventfd.h>                              // eventfd, eventfd_read, eventfd_write
 
 #include <mosquitto.h>                                // mosquitto_*
 #include <mqtt_protocol.h>                            // MQTT_SUB_OPT_NO_LOCAL
@@ -344,6 +347,46 @@ static int64_t nowMs(void)
 
 // -----------------------------------------------------------------------------
 //
+// loopOnce - what mosquitto_loop does, with poll: read, write and keep the connection alive; ms at most without anything to do
+//
+// mosquitto_loop uses select, and refuses a connection whose file descriptor is 1024 or higher: a broker with a thousand
+// HTTP clients connected would have no MQTT. wakeFd: readable when another thread has something for the connection to
+// send; -1: there is no other thread.
+//
+static int loopOnce(struct mosquitto* mosq, int wakeFd, int ms)
+{
+  int sock = mosquitto_socket(mosq);
+
+  if (sock < 0)
+    return MOSQ_ERR_NO_CONN;
+
+  struct pollfd fdV[2] = { { sock, POLLIN, 0 }, { wakeFd, POLLIN, 0 } };
+  int           rc     = MOSQ_ERR_SUCCESS;
+
+  if (mosquitto_want_write(mosq) == true)
+    fdV[0].events |= POLLOUT;
+
+  poll(fdV, 2, ms);
+
+  if (fdV[1].revents != 0)
+  {
+    eventfd_t n;
+    eventfd_read(wakeFd, &n);
+  }
+
+  if ((fdV[0].revents & ~POLLOUT) != 0)               // POLLERR, POLLHUP: the read says what it is
+    rc = mosquitto_loop_read(mosq, 1);
+
+  if ((rc == MOSQ_ERR_SUCCESS) && ((fdV[0].revents & POLLOUT) != 0))
+    rc = mosquitto_loop_write(mosq, 1);
+
+  return (rc == MOSQ_ERR_SUCCESS) ? mosquitto_loop_misc(mosq) : rc;
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
 // loopUntil - libmosquitto's loop pumped until *doneP (NULL: until the connection is closed), or the time is out
 //
 // By the clock, not by the number of loops: a loop returns as soon as anything has been read or written.
@@ -354,7 +397,7 @@ static void loopUntil(struct mosquitto* mosq, const bool* doneP, const int* refu
 
   while (((doneP == NULL) || ((*doneP == false) && (*refusedP == 0))) && (nowMs() < endMs))
   {
-    if (mosquitto_loop(mosq, 100, 1) != MOSQ_ERR_SUCCESS)   // MOSQ_ERR_NO_CONN: closed
+    if (loopOnce(mosq, -1, 100) != MOSQ_ERR_SUCCESS)   // MOSQ_ERR_NO_CONN: closed
       break;
   }
 }
@@ -509,6 +552,7 @@ typedef struct MqttLink
   struct mosquitto*  mosq;
   struct MqttConn*   cnP;              // the Bridge it is made for
   pthread_t          thread;
+  int                wakeFd;           // an eventfd: there is something to be sent, from another thread
   int                attempts;         // connects since the last one that worked; the thread's own
   bool               stop;             // under mutex
   pthread_mutex_t    mutex;
@@ -669,6 +713,8 @@ static void channelSubscribe(MqttConn* cnP, MqttChannel* cP)
 
   int rc = (cnP->version == MQTT_PROTOCOL_V5) ? mosquitto_subscribe_v5(cnP->linkP->mosq, NULL, cP->topic, cP->qos, MQTT_SUB_OPT_NO_LOCAL, NULL)
                                               : mosquitto_subscribe(cnP->linkP->mosq, NULL, cP->topic, cP->qos);
+
+  eventfd_write(cnP->linkP->wakeFd, 1);
 
   if ((rc != MOSQ_ERR_SUCCESS) && (rc != MOSQ_ERR_NO_CONN))   // not connected yet: onConnect subscribes it
     COR_W("mqtt '%s': cannot subscribe to '%s': %s", cnP->alias, cP->topic, mosquitto_strerror(rc));
@@ -1008,7 +1054,7 @@ static void* linkServe(void* vP)
 
   while (true)
   {
-    int rc = mosquitto_loop(linkP->mosq, 1000, 1);    // returns at once when a publish or a disconnect is queued
+    int rc = loopOnce(linkP->mosq, linkP->wakeFd, 1000);
 
     pthread_mutex_lock(&linkP->mutex);
 
@@ -1056,6 +1102,7 @@ static void* linkServe(void* vP)
 static void linkFree(MqttLink* linkP)
 {
   mosquitto_destroy(linkP->mosq);
+  if (linkP->wakeFd >= 0) close(linkP->wakeFd);
   pthread_cond_destroy(&linkP->cond);
   pthread_mutex_destroy(&linkP->mutex);
   free(linkP);
@@ -1070,6 +1117,7 @@ static void linkFree(MqttLink* linkP)
 static void linkClose(MqttLink* linkP)
 {
   mosquitto_disconnect(linkP->mosq);
+  eventfd_write(linkP->wakeFd, 1);
 
   pthread_mutex_lock(&linkP->mutex);
   linkP->stop = true;
@@ -1103,14 +1151,15 @@ static MqttLink* linkNew(MqttConn* cnP, MqttUri* uP, const char* clientId, int v
     return NULL;
   }
 
-  linkP->cnP = cnP;
+  linkP->cnP    = cnP;
+  linkP->wakeFd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
   pthread_mutex_init(&linkP->mutex, NULL);
   pthread_cond_init(&linkP->cond, NULL);
 
   struct mosquitto* mosq = mosquitto_new((clientId[0] != 0) ? clientId : NULL, true, linkP);
 
   linkP->mosq = mosq;
-  if (mosq == NULL)
+  if ((mosq == NULL) || (linkP->wakeFd < 0))
   {
     snprintf(why, whySize, "cannot make an MQTT client");
     linkFree(linkP);
@@ -1329,7 +1378,10 @@ static int connChannelDel(MqttConn* cnP, const char* endpoint)
 
     *prevPP = cP->next;
     if (cP->direction != BridgeDirectionOut)
+    {
       mosquitto_unsubscribe(cnP->linkP->mosq, NULL, cP->topic);
+      eventfd_write(cnP->linkP->wakeFd, 1);
+    }
 
     pthread_mutex_unlock(&cnP->mtx);
     channelFree(cP);
@@ -1361,6 +1413,8 @@ static int connPublish(MqttConn* cnP, const char* endpoint, const char* json)
 
   int len = strlen(json);
   int rc  = mosquitto_publish(cnP->linkP->mosq, NULL, cP->topic, len, json, cP->qos, false);
+
+  eventfd_write(cnP->linkP->wakeFd, 1);
 
   //
   // Its echo waits for the lock (onMessage). One that was not published has none: remembered, it would be taken for

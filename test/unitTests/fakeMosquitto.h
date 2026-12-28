@@ -48,7 +48,7 @@ extern void         fakeMessageBytes(int conn, const char* topic, const char* pa
 extern const char*  fakeLastWords;                    // a topic: a connection told to disconnect first connects and has a message on it
 
 //
-// A notification's server, in mosquitto_loop: the PUBLISH is answered in loop number fakeAckAt (-1: never) with
+// A notification's server, in the plugin's loop: the PUBLISH is answered in loop number fakeAckAt (-1: never) with
 // fakeAckCode, and the UNSUBSCRIBE in the one after it is sent; each loop takes fakeLoopMs of the clock
 //
 extern int          fakeAckAt;

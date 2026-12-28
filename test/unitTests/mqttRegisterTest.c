@@ -738,7 +738,7 @@ COR_TEST(aBridgeOverTheApi)
 //
 COR_TEST(anUpdateThatFailsChangesNothing)
 {
-  static const char* callV[] = { "new", "connect_async", "thread" };
+  static const char* callV[] = { "new", "eventfd", "connect_async", "thread" };
   void*              m2P     = NULL;
   char               why[256];
 
@@ -747,7 +747,7 @@ COR_TEST(anUpdateThatFailsChangesNothing)
   COR_CHECK_INT(driver.bridgeAdd("m2", SITE2, &m2P, why, sizeof(why)), BRIDGE_OK);
   driver.instChannelAdd(m2P, "t", BridgeChannelTypeChannel, BridgeChannelTopic, BridgeDirectionBoth, NULL);
 
-  for (int ix = 0; ix < 3; ix++)
+  for (int ix = 0; ix < 4; ix++)
   {
     fakeFail(callV[ix], MOSQ_ERR_INVAL);
     COR_CHECK_INT(driver.bridgeUpdate(m2P, SITE2_NEW, why, sizeof(why)), BRIDGE_ERR);

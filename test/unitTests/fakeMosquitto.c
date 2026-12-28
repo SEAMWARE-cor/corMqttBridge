@@ -219,7 +219,25 @@ void fakeThreadWaits(void)
 
 
 
-static int fakeLoop(struct mosquitto* mosq, int timeout, int maxPackets)
+//
+// Whatever loop it is, there is something to be read, and the server speaks in the read
+//
+static int  fakeSocket(struct mosquitto* mosq)     { return 0;                 }
+static bool fakeWantWrite(struct mosquitto* mosq)  { return false;             }
+static int  fakeLoopMisc(struct mosquitto* mosq)   { return MOSQ_ERR_SUCCESS;  }
+
+static int fakePoll(struct pollfd* fdV, nfds_t fds, int ms)
+{
+  fdV[0].revents = POLLIN;
+  return 1;
+}
+
+static int fakeEventfd(unsigned int count, int flags)
+{
+  return ((failing != NULL) && (strcmp(failing, "eventfd") == 0)) ? -1 : __real_eventfd(count, flags);
+}
+
+static int fakeLoop(struct mosquitto* mosq, int maxPackets)
 {
   __atomic_add_fetch(&clockMs, fakeLoopMs, __ATOMIC_RELAXED);
   if (script != NULL)
@@ -277,7 +295,12 @@ void fakeStart(void)
   mosquitto_subscribeMock                = fakeSubscribe;
   mosquitto_subscribe_v5Mock             = fakeSubscribeV5;
   mosquitto_unsubscribeMock              = fakeUnsubscribe;
-  mosquitto_loopMock                     = fakeLoop;
+  mosquitto_socketMock                   = fakeSocket;
+  mosquitto_want_writeMock               = fakeWantWrite;
+  mosquitto_loop_readMock                = fakeLoop;
+  mosquitto_loop_miscMock                = fakeLoopMisc;
+  pollMock                               = fakePoll;
+  eventfdMock                            = fakeEventfd;
   mosquitto_reconnect_asyncMock          = fakeReconnect;
   mosquitto_threaded_setMock             = fakeThreaded;
   pthread_createMock                     = fakeThreadCreate;

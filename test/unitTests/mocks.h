@@ -10,6 +10,7 @@
 // The functions that a unit test can replace (corBase corUnitTest.h, COR_MOCK) - one line each, the makefile reads them.
 // All of libmosquitto that needs a server is here: fakeMosquitto.c replaces it.
 //
+#include <poll.h>                                     // struct pollfd, nfds_t
 #include <pthread.h>                                  // pthread_*
 #include <stdio.h>                                    // FILE
 #include <stdlib.h>                                   // size_t
@@ -51,6 +52,11 @@ COR_MOCK(int, mosquitto_publish, (struct mosquitto* mosq, int* mid, const char* 
 COR_MOCK(int, mosquitto_subscribe, (struct mosquitto* mosq, int* mid, const char* topic, int qos), (mosq, mid, topic, qos))
 COR_MOCK(int, mosquitto_subscribe_v5, (struct mosquitto* mosq, int* mid, const char* topic, int qos, int options, const mosquitto_property* propsP), (mosq, mid, topic, qos, options, propsP))
 COR_MOCK(int, mosquitto_unsubscribe, (struct mosquitto* mosq, int* mid, const char* topic), (mosq, mid, topic))
-COR_MOCK(int, mosquitto_loop, (struct mosquitto* mosq, int timeout, int maxPackets), (mosq, timeout, maxPackets))
+COR_MOCK(int, mosquitto_socket, (struct mosquitto* mosq), (mosq))
+COR_MOCK(bool, mosquitto_want_write, (struct mosquitto* mosq), (mosq))
+COR_MOCK(int, mosquitto_loop_read, (struct mosquitto* mosq, int maxPackets), (mosq, maxPackets))
+COR_MOCK(int, mosquitto_loop_misc, (struct mosquitto* mosq), (mosq))
+COR_MOCK(int, poll, (struct pollfd* fdV, nfds_t fds, int ms), (fdV, fds, ms))
+COR_MOCK(int, eventfd, (unsigned int count, int flags), (count, flags))
 
 #endif  // TEST_MOCKS_H_
