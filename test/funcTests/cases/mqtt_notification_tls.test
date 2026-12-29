@@ -1,0 +1,71 @@
+#
+# FILE            mqtt_notification_tls.test
+#
+# Copyright 2026 Seamware
+# SPDX-License-Identifier: Apache-2.0
+#
+# mqtts:// to a server whose certificate nobody has signed: refused - and accepted by a broker started with --insecureNotif
+#
+--NAME--
+Notifications over mqtts:// - a self-signed certificate is refused, and accepted with --insecureNotif
+
+--TAGS--
+mqtt notifications tls
+
+--INIT--
+serverStop
+brokerStop
+rm -rf "${MQTT_TEST_DIR:?}"
+mkdir -p "$MQTT_TEST_DIR"
+openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=127.0.0.1 -keyout $MQTT_TEST_DIR/key.pem -out $MQTT_TEST_DIR/cert.pem 2> /dev/null
+serverStart "allow_anonymous true" "listener $((MQTT_SERVER_PORT + 100)) 127.0.0.1" "certfile $MQTT_TEST_DIR/cert.pem" "keyfile $MQTT_TEST_DIR/key.pem"
+echo '{}' > $MQTT_TEST_DIR/bridges.json
+brokerStart
+
+--RUN--
+subscribeAndNotify() {
+  api POST v1/subscriptions '{"id": "urn:ngsi-ld:Subscription:S1", "type": "Subscription", "entities": [{"type": "T"}],
+                              "notification": {"endpoint": {"uri": "mqtts://127.0.0.1:'$((MQTT_SERVER_PORT + 100))'/plant/a", "accept": "application/json"}}}'
+  api POST v1/entities '{"id": "urn:ngsi-ld:T:E", "type": "T"}'
+  notificationAwait urn:ngsi-ld:Subscription:S1 $1 1
+}
+
+echo "01. The certificate cannot be verified - the notification fails, and nothing is published"
+echo "========================================================================================="
+listenerStart plant/a
+subscribeAndNotify timesFailed
+wc -l < $MQTT_TEST_DIR/messages
+echo
+echo
+
+
+echo "02. A broker with --insecureNotif - delivered"
+echo "============================================="
+brokerStart --insecureNotif
+subscribeAndNotify timesSent
+messagesAwait 1 | cut -d ' ' -f 1,2
+echo
+echo
+
+
+--TEARDOWN--
+brokerStop
+serverStop
+
+--EXPECT--
+01. The certificate cannot be verified - the notification fails, and nothing is published
+=========================================================================================
+201
+201
+failed timesSent=1 timesFailed=1
+0
+
+
+02. A broker with --insecureNotif - delivered
+=============================================
+201
+201
+ok timesSent=1 timesFailed=0
+plant/a qos0
+
+

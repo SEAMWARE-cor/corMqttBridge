@@ -1,0 +1,150 @@
+#
+# FILE            mqtt_notifications.test
+#
+# Copyright 2026 Seamware
+# SPDX-License-Identifier: Apache-2.0
+#
+# Notifications to mqtt://, as the Subscription says: QoS, version, retain, user and password - and what the server refuses.
+# The server has two users: coraine may write under plant/ only, reader reads everything.
+#
+--NAME--
+Notifications over MQTT - QoS, version, retain, user; a topic the server does not let us write is a failure
+
+--TAGS--
+mqtt notifications
+
+--INIT--
+serverStop
+brokerStop
+rm -rf "${MQTT_TEST_DIR:?}"
+mkdir -p "$MQTT_TEST_DIR"
+touch $MQTT_TEST_DIR/users
+mosquitto_passwd -b $MQTT_TEST_DIR/users coraine secret 2> /dev/null
+mosquitto_passwd -b $MQTT_TEST_DIR/users reader secret 2> /dev/null
+cat > $MQTT_TEST_DIR/acl <<A
+user coraine
+topic write plant/#
+user reader
+topic read #
+A
+chmod 600 $MQTT_TEST_DIR/users $MQTT_TEST_DIR/acl
+serverStart "password_file $MQTT_TEST_DIR/users" "acl_file $MQTT_TEST_DIR/acl"
+echo '{}' > $MQTT_TEST_DIR/bridges.json
+brokerStart
+
+--RUN--
+
+#
+# notify <n> <uri> <notifierInfo> <timesSent|timesFailed> - Subscription S<n> for type T<n>, an entity of it, and the outcome
+#
+notify() {
+  api POST v1/subscriptions '{"id": "urn:ngsi-ld:Subscription:S'$1'", "type": "Subscription", "entities": [{"type": "T'$1'"}],
+                              "notification": {"format": "keyValues", "endpoint": {"uri": "'"$2"'", "accept": "application/json"'"${3:+, \"notifierInfo\": [$3]}"'}}}'
+  api POST v1/entities '{"id": "urn:ngsi-ld:T'$1':E", "type": "T'$1'", "a": {"type": "Property", "value": '$1'}}'
+  notificationAwait urn:ngsi-ld:Subscription:S$1 $4 1
+}
+
+#
+# messageShow - the messages: topic, QoS, retained, and the entities in the envelope's body
+#
+messageShow() {
+  python3 -c 'import sys, json
+for line in sys.stdin:
+  head, message = line.split(" {", 1)
+  m = json.loads("{" + message)
+  print(head, sorted(m), json.dumps(m["body"]["data"], sort_keys=True))'
+}
+
+U=mqtt://coraine:secret@127.0.0.1:$MQTT_SERVER_PORT
+
+
+echo "01. QoS 0, 1 and 2, MQTT 5 and 3.1.1"
+echo "===================================="
+listenerStart 'plant/#' reader secret
+notify 1 $U/plant/a   ''                                                                            timesSent
+notify 2 $U/plant/a/b '{"key": "MQTT-QoS", "value": "1"}'                                           timesSent
+notify 3 $U/plant/c   '{"key": "MQTT-QoS", "value": "2"}'                                           timesSent
+notify 4 $U/plant/d   '{"key": "MQTT-QoS", "value": "1"}, {"key": "MQTT-Version", "value": "mqtt3.1.1"}'  timesSent
+messagesAwait 4 | messageShow
+echo
+echo
+
+
+echo "02. MQTT-Retain: the message is there for whoever comes later"
+echo "============================================================="
+notify 5 $U/plant/kept '{"key": "MQTT-QoS", "value": "1"}, {"key": "MQTT-Retain", "value": "true"}'  timesSent
+listenerStart 'plant/#' reader secret
+messagesAwait 1 | messageShow
+echo
+echo
+
+
+echo "03. The wrong password; no user; nobody listens on the port - failures"
+echo "======================================================================"
+notify 6 mqtt://coraine:wrong@127.0.0.1:$MQTT_SERVER_PORT/plant/a '' timesFailed
+notify 7 mqtt://127.0.0.1:$MQTT_SERVER_PORT/plant/a               '' timesFailed
+notify 8 mqtt://127.0.0.1:1/plant/a                               '' timesFailed
+echo
+echo
+
+
+echo "04. A topic the user may not write, QoS 1: the server acknowledges with 'not authorized' - a failure, not a delivery"
+echo "===================================================================================================================="
+notify 9 $U/office/a '{"key": "MQTT-QoS", "value": "1"}' timesFailed
+echo
+echo
+
+
+--TEARDOWN--
+brokerStop
+serverStop
+
+--EXPECT--
+01. QoS 0, 1 and 2, MQTT 5 and 3.1.1
+====================================
+201
+201
+ok timesSent=1 timesFailed=0
+201
+201
+ok timesSent=1 timesFailed=0
+201
+201
+ok timesSent=1 timesFailed=0
+201
+201
+ok timesSent=1 timesFailed=0
+plant/a qos0 ['body', 'metadata'] [{"a": 1, "id": "urn:ngsi-ld:T1:E", "type": "T1"}]
+plant/a/b qos1 ['body', 'metadata'] [{"a": 2, "id": "urn:ngsi-ld:T2:E", "type": "T2"}]
+plant/c qos2 ['body', 'metadata'] [{"a": 3, "id": "urn:ngsi-ld:T3:E", "type": "T3"}]
+plant/d qos1 ['body', 'metadata'] [{"a": 4, "id": "urn:ngsi-ld:T4:E", "type": "T4"}]
+
+
+02. MQTT-Retain: the message is there for whoever comes later
+=============================================================
+201
+201
+ok timesSent=1 timesFailed=0
+plant/kept qos1 retained ['body', 'metadata'] [{"a": 5, "id": "urn:ngsi-ld:T5:E", "type": "T5"}]
+
+
+03. The wrong password; no user; nobody listens on the port - failures
+======================================================================
+201
+201
+failed timesSent=1 timesFailed=1
+201
+201
+failed timesSent=1 timesFailed=1
+201
+201
+failed timesSent=1 timesFailed=1
+
+
+04. A topic the user may not write, QoS 1: the server acknowledges with 'not authorized' - a failure, not a delivery
+====================================================================================================================
+201
+201
+failed timesSent=1 timesFailed=1
+
+

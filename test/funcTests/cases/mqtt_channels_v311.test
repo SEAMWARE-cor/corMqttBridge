@@ -1,0 +1,92 @@
+#
+# FILE            mqtt_channels_v311.test
+#
+# Copyright 2026 Seamware
+# SPDX-License-Identifier: Apache-2.0
+#
+# MQTT 3.1.1 has no no-local option: what the bridge publishes on a topic it listens to comes back. None of it may become
+# a sample - with several writes on their way either: the echo of an older one would put the attribute back to that value.
+# (The server is stopped, SIGSTOP, while they are made: not one echo is back before the last write.)
+#
+--NAME--
+Channels, MQTT 3.1.1 - twenty writes, twenty echoes, no sample; a device's own is one
+
+--TAGS--
+mqtt channels
+
+--INIT--
+serverStop
+brokerStop
+rm -rf "${MQTT_TEST_DIR:?}"
+mkdir -p "$MQTT_TEST_DIR"
+serverStart
+cat > $MQTT_TEST_DIR/bridges.json <<J
+{ "mqtt": { "server": { "uri": "mqtt://127.0.0.1:$MQTT_SERVER_PORT", "MQTT-Version": "mqtt3.1.1" },
+            "ngsild": { "topics": {
+              "tank1/level":    { "entityId": "urn:ngsi-ld:Tank:T1", "entityType": "Tank", "attribute": "level" },
+              "tank1/setpoint": { "entityId": "urn:ngsi-ld:Tank:T1", "entityType": "Tank", "attribute": "setpoint",
+                                  "channelInfo": [ { "key": "MQTT-QoS", "value": "1" } ] } } } } }
+J
+brokerStart
+devicePublish tank1/setpoint 0 retain
+entityAwait urn:ngsi-ld:Tank:T1 setpoint '"setpoint": 0'
+
+--RUN--
+echo "01. Twenty writes before the server sends anything back - then all of them come"
+echo "=============================================================================="
+listenerStart tank1/setpoint
+kill -STOP $(cat $MQTT_TEST_DIR/mosquitto.pid)
+for i in $(seq 1 20); do attrPatch urn:ngsi-ld:Tank:T1 setpoint "{\"value\": $i}"; done | uniq -c | sed 's/^ *//'
+kill -CONT $(cat $MQTT_TEST_DIR/mosquitto.pid)
+messagesAwait 21 | awk '{ print $NF }' | paste -s -d ' '
+echo
+echo
+
+
+echo "02. A device's message on tank1/level, behind all of them on the same connection - then no echo is still to come"
+echo "================================================================================================================"
+devicePublish tank1/level 5 retain
+entityAwait urn:ngsi-ld:Tank:T1 level '"level": 5'
+entityGet urn:ngsi-ld:Tank:T1 setpoint keyValues
+channels
+echo
+echo
+
+
+echo "03. The device says 20 itself - a sample"
+echo "========================================"
+devicePublish tank1/setpoint 20
+for i in $(seq 1 100); do channels | grep -q 'setpoint.*samplesIn=2' && break; sleep 0.05; done
+channels
+echo
+echo
+
+
+--TEARDOWN--
+brokerStop
+serverStop
+
+--EXPECT--
+01. Twenty writes before the server sends anything back - then all of them come
+==============================================================================
+20 204
+0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20
+
+
+02. A device's message on tank1/level, behind all of them on the same connection - then no echo is still to come
+================================================================================================================
+{
+  "id": "urn:ngsi-ld:Tank:T1",
+  "setpoint": 20,
+  "type": "Tank"
+}
+tank1/level available samplesIn=1 samplesOut=0
+tank1/setpoint available samplesIn=1 samplesOut=20
+
+
+03. The device says 20 itself - a sample
+========================================
+tank1/level available samplesIn=1 samplesOut=0
+tank1/setpoint available samplesIn=2 samplesOut=20
+
+

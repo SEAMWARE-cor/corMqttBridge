@@ -1,0 +1,114 @@
+#
+# FILE            mqtt_bridges.test
+#
+# Copyright 2026 Seamware
+# SPDX-License-Identifier: Apache-2.0
+#
+# Bridges made over the broker's API: a connection of their own each, to the server of their bridgeOptions. The file has no
+# server - the plugin's own Bridge is for notifications only, and carries no Channel.
+#
+--NAME--
+Bridges over the API - created, their Channels, changed, refused, deleted
+
+--TAGS--
+mqtt bridges
+
+--INIT--
+serverStop
+brokerStop
+rm -rf "${MQTT_TEST_DIR:?}"
+mkdir -p "$MQTT_TEST_DIR"
+serverStart
+echo '{ "mqtt": { "ngsild": { "topics": { "x": { "entityId": "urn:ngsi-ld:Tank:T0", "entityType": "Tank", "attribute": "x" } } } } }' > $MQTT_TEST_DIR/bridges.json
+brokerStart
+
+--RUN--
+B=urn:ngsi-ld:ContextBridge
+S=mqtt://127.0.0.1:$MQTT_SERVER_PORT
+
+echo "01. Bridge site2 and a Channel on it - a device's 7 comes in"
+echo "============================================================"
+api POST ex/v1/bridges '{"id": "'$B':site2", "type": "ContextBridge", "plugin": "mqtt", "bridgeOptions": {"server": {"uri": "'$S'", "clientId": "a"}}}'
+api POST ex/v1/channels '{"id": "urn:ngsi-ld:Channel:C1", "type": "Channel", "bridgeId": "'$B':site2", "channelTarget": "tank2/level", "channelKind": "topic",
+                          "entity": {"id": "urn:ngsi-ld:Tank:T2", "type": "Tank"}, "entityAttribute": "level"}'
+devicePublish tank2/level 7 retain
+entityAwait urn:ngsi-ld:Tank:T2 level '"level": 7'
+channels
+echo
+echo
+
+
+echo "02. What is refused: the same client of the same server, a server with a topic, a port that is not one"
+echo "======================================================================================================"
+api POST ex/v1/bridges '{"id": "'$B':site3", "type": "ContextBridge", "plugin": "mqtt", "bridgeOptions": {"server": {"uri": "'$S'", "clientId": "a"}}}'
+api POST ex/v1/bridges '{"id": "'$B':site3", "type": "ContextBridge", "plugin": "mqtt", "bridgeOptions": {"server": {"uri": "'$S'/topic"}}}'
+api POST ex/v1/bridges '{"id": "'$B':site3", "type": "ContextBridge", "plugin": "mqtt", "bridgeOptions": {"server": {"uri": "mqtt://127.0.0.1:99999"}}}'
+echo
+echo
+
+
+echo "03. PATCH: another client id - a new connection, the Channel on it: it gets the retained 8"
+echo "=========================================================================================="
+serverStop
+serverStart
+devicePublish tank2/level 8 retain
+api PATCH ex/v1/bridges/$B:site2 '{"bridgeOptions": {"server": {"uri": "'$S'", "clientId": "b", "MQTT-Version": "mqtt3.1.1"}}}'
+entityAwait urn:ngsi-ld:Tank:T2 level '"level": 8'
+entityGet urn:ngsi-ld:Tank:T2 level keyValues
+echo
+echo
+
+
+echo "04. DELETE - the Channel is gone with it, and a write is published no more"
+echo "=========================================================================="
+listenerStart tank2/level
+messagesAwait 1
+api DELETE ex/v1/bridges/$B:site2
+attrPatch urn:ngsi-ld:Tank:T2 level '{"value": 9}'
+devicePublish tank2/level 10
+messagesAwait 2
+channels
+echo
+echo
+
+
+--TEARDOWN--
+brokerStop
+serverStop
+
+--EXPECT--
+01. Bridge site2 and a Channel on it - a device's 7 comes in
+============================================================
+201
+201
+tank2/level available samplesIn=1 samplesOut=0
+x dormant samplesIn=0 samplesOut=0 - the bridge would not carry it: its address or channelInfo does not fit the transport
+
+
+02. What is refused: the same client of the same server, a server with a topic, a port that is not one
+======================================================================================================
+400 bridge plugin 'mqtt' would not bring 'site3' up: another Bridge is client 'a' of 127.0.0.1:19152 already - give this one a clientId of its own
+400 bridge plugin 'mqtt' would not bring 'site3' up: server.uri 'mqtt://127.0.0.1:19152/topic' is not mqtt[s]://[user[:pass]@]host[:port] - no topic: those are the Channels'
+400 bridge plugin 'mqtt' would not bring 'site3' up: server.uri 'mqtt://127.0.0.1:99999' is not mqtt[s]://[user[:pass]@]host[:port]
+
+
+03. PATCH: another client id - a new connection, the Channel on it: it gets the retained 8
+==========================================================================================
+204
+{
+  "id": "urn:ngsi-ld:Tank:T2",
+  "level": 8,
+  "type": "Tank"
+}
+
+
+04. DELETE - the Channel is gone with it, and a write is published no more
+==========================================================================
+tank2/level qos1 retained 8
+204
+204
+tank2/level qos1 retained 8
+tank2/level qos1 10
+x dormant samplesIn=0 samplesOut=0 - the bridge would not carry it: its address or channelInfo does not fit the transport
+
+

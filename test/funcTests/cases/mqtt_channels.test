@@ -1,0 +1,127 @@
+#
+# FILE            mqtt_channels.test
+#
+# Copyright 2026 Seamware
+# SPDX-License-Identifier: Apache-2.0
+#
+# Channels over MQTT 5: a topic <-> an entity attribute, with a real server (mosquitto) between the bridge and the device.
+# The bridge subscribes some time after the broker's start; a device's first message is retained, so it gets it whenever.
+#
+--NAME--
+Channels, MQTT 5 - a message in, a write out, no echo; a server that is not up yet, and one that restarts
+
+--TAGS--
+mqtt channels
+
+--INIT--
+serverStop
+brokerStop
+rm -rf "${MQTT_TEST_DIR:?}"
+mkdir -p "$MQTT_TEST_DIR"
+cat > $MQTT_TEST_DIR/bridges.json <<J
+{ "mqtt": { "server": { "uri": "mqtt://127.0.0.1:$MQTT_SERVER_PORT", "clientId": "plant" },
+            "ngsild": { "topics": {
+              "tank1/level":    { "entityId": "urn:ngsi-ld:Tank:T1", "entityType": "Tank", "attribute": "level",
+                                  "channelInfo": [ { "key": "MQTT-QoS", "value": "1" } ] },
+              "tank1/state":    { "entityId": "urn:ngsi-ld:Tank:T1", "entityType": "Tank", "attribute": "state" },
+              "tank1/setpoint": { "entityId": "urn:ngsi-ld:Tank:T1", "entityType": "Tank", "attribute": "setpoint" },
+              "tank2/+":        { "entityId": "urn:ngsi-ld:Tank:T2", "entityType": "Tank", "attribute": "wildcard" },
+              "tank2/qos":      { "entityId": "urn:ngsi-ld:Tank:T2", "entityType": "Tank", "attribute": "qos",
+                                  "channelInfo": [ { "key": "MQTT-QoS", "value": "3" } ] } } } } }
+J
+brokerStart
+
+--RUN--
+echo "01. The broker runs, the MQTT server does not yet. It starts, and a device says 42.5 on tank1/level"
+echo "==================================================================================================="
+serverStart
+devicePublish tank1/level 42.5 retain
+entityAwait urn:ngsi-ld:Tank:T1 level '"level": 42.5'
+entityGet urn:ngsi-ld:Tank:T1 level keyValues
+echo
+echo
+
+
+echo "02. 'running' on tank1/state is not JSON - a JSON string"
+echo "========================================================="
+devicePublish tank1/state running
+entityAwait urn:ngsi-ld:Tank:T1 state '"state": "running"'
+entityGet urn:ngsi-ld:Tank:T1 state keyValues
+echo
+echo
+
+
+echo "03. PATCH setpoint 70 - published on tank1/setpoint"
+echo "==================================================="
+listenerStart tank1/setpoint
+attrPatch urn:ngsi-ld:Tank:T1 setpoint '{"value": 70}'
+messagesAwait 1
+echo
+echo
+
+
+echo "04. The server restarts - the bridge is back by itself, and has its topics"
+echo "=========================================================================="
+serverStop
+serverStart
+devicePublish tank1/level 43 retain
+entityAwait urn:ngsi-ld:Tank:T1 level '"level": 43' 20
+entityGet urn:ngsi-ld:Tank:T1 level keyValues
+echo
+echo
+
+
+echo "05. GET /channels - setpoint never came back in; a wildcard and QoS 3 are not carried"
+echo "====================================================================================="
+channels
+echo
+echo
+
+
+--TEARDOWN--
+brokerStop
+serverStop
+
+--EXPECT--
+01. The broker runs, the MQTT server does not yet. It starts, and a device says 42.5 on tank1/level
+===================================================================================================
+{
+  "id": "urn:ngsi-ld:Tank:T1",
+  "level": 42.5,
+  "type": "Tank"
+}
+
+
+02. 'running' on tank1/state is not JSON - a JSON string
+=========================================================
+{
+  "id": "urn:ngsi-ld:Tank:T1",
+  "state": "running",
+  "type": "Tank"
+}
+
+
+03. PATCH setpoint 70 - published on tank1/setpoint
+===================================================
+204
+tank1/setpoint qos0 70
+
+
+04. The server restarts - the bridge is back by itself, and has its topics
+==========================================================================
+{
+  "id": "urn:ngsi-ld:Tank:T1",
+  "level": 43,
+  "type": "Tank"
+}
+
+
+05. GET /channels - setpoint never came back in; a wildcard and QoS 3 are not carried
+=====================================================================================
+tank1/level available samplesIn=2 samplesOut=0
+tank1/setpoint available samplesIn=0 samplesOut=1
+tank1/state available samplesIn=1 samplesOut=0
+tank2/+ dormant samplesIn=0 samplesOut=0 - the bridge would not carry it: its address or channelInfo does not fit the transport
+tank2/qos dormant samplesIn=0 samplesOut=0 - the bridge would not carry it: its address or channelInfo does not fit the transport
+
+

@@ -1,0 +1,115 @@
+#
+# Build the bridge against the cor stack, check it still satisfies the bridge contract, and run its
+# functional tests against a broker built from the same stack.
+#
+# The job runs inside the cor stack's CI base image - the image coraine's own CI uses - and the repos
+# are SIBLINGS, as on a workstation: this one in stack/<repo>, corLibs' bootstrap.sh clones the cor
+# libs beside it, coraine is checked out beside them. The tests need no database server: the broker
+# runs on ramDB.
+#
+name: CI
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+
+    #
+    # Pinned, as in coraine's ci.yml: a red run is then a change in this repo, not in the image.
+    # The tag moves with coraine's.
+    #
+    container:
+      image: quay.io/seamware/coraine-ci:2026-12-27-db7584b
+
+    env:
+      SEAMWARE_PLUGIN_DIR: /opt/seamware/plugins
+
+    steps:
+      - name: Check out this bridge
+        uses: actions/checkout@v4
+        with:
+          path: stack/bridge
+
+      - name: Check out corLibs
+        uses: actions/checkout@v4
+        with:
+          repository: SEAMWARE-cor/corLibs
+          path: stack/corLibs
+
+      - name: Check out coraine
+        uses: actions/checkout@v4
+        with:
+          repository: SEAMWARE/coraine
+          path: stack/coraine
+
+      - name: Clone and build the cor libs
+        working-directory: stack/corLibs
+        run: ./bootstrap.sh
+
+      - name: What the image may lack
+        run: |
+          need=""
+          [ -f /usr/include/mosquitto.h ] || need="$need libmosquitto-dev"
+          [ -x /usr/sbin/mosquitto ] || need="$need mosquitto"
+          command -v valgrind > /dev/null || need="$need valgrind"
+          [ -z "$need" ] || { apt-get update -qq && apt-get install -y -qq $need; }
+
+      #
+      # Seconds, and first: it names a broken contract as such, before the full build can fail on it
+      #
+      - name: Bridge contract check
+        working-directory: stack/bridge
+        run: make contract
+
+      - name: Build the bridge - release, then debug
+        working-directory: stack/bridge
+        run: |
+          make BUILD=release
+          make clean
+          make
+
+      - name: Unit tests - plain, sanitizers, valgrind
+        working-directory: stack/bridge
+        run: |
+          make unit
+          make unit-san
+          make unit-valgrind
+
+      - name: Build and install coraine
+        working-directory: stack/coraine
+        run: |
+          mkdir -p /opt/seamware/plugins /opt/seamware/etc
+          make di
+
+      - name: Functional tests
+        working-directory: stack/bridge
+        #
+        # corTest sorts JSON bodies with the corJson tool and refuses to run without it: built with corJson,
+        # not on PATH here (as in coraine's ci.yml)
+        #
+        env:
+          CORJSON: ${{ github.workspace }}/stack/corJson/bin/corJson
+        run: make test CORTEST=../corLibs/bin/corTest
+
+      - name: Coverage - unit and functional tests together
+        working-directory: stack/bridge
+        env:
+          CORJSON: ${{ github.workspace }}/stack/corJson/bin/corJson
+        run: |
+          make -s coverage CORTEST=../corLibs/bin/corTest > coverage.txt
+          { echo '```'; grep '%' coverage.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          tail -1 coverage.txt
+
+      - name: Keep what a failing test left
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: functests
+          path: |
+            stack/bridge/test/funcTests/cases/*.out
+            stack/bridge/test/funcTests/cases/*.diff
+            stack/bridge/test/funcTests/cases/*.stderr
+            /tmp/mqtt-bridge-test/*.log

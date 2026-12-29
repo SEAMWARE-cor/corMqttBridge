@@ -1,0 +1,84 @@
+#
+# FILE            mqtt_many_connections.test
+#
+# Copyright 2026 Seamware
+# SPDX-License-Identifier: Apache-2.0
+#
+# A broker with a thousand HTTP clients that stay connected: the connections to the MQTT server get file descriptors that do
+# not fit in select()'s set. A notification, and a Bridge made now.
+#
+--NAME--
+A thousand HTTP connections open - a notification and a Channel all the same
+
+--TAGS--
+mqtt notifications channels
+
+--INIT--
+serverStop
+brokerStop
+rm -rf "${MQTT_TEST_DIR:?}"
+mkdir -p "$MQTT_TEST_DIR"
+serverStart
+echo '{}' > $MQTT_TEST_DIR/bridges.json
+ulimit -n 4096
+brokerStart
+python3 -c 'import socket, sys, time
+socks = [socket.create_connection(("localhost", int(sys.argv[1]))) for _ in range(1000)]
+time.sleep(60)' $MQTT_PORT > /dev/null 2>&1 &
+echo $! > $MQTT_TEST_DIR/clients.pid
+
+--RUN--
+for i in $(seq 1 100); do [ $(ls /proc/$(cat $MQTT_TEST_DIR/broker.pid)/fd | wc -l) -gt 1024 ] && break; sleep 0.05; done
+
+echo "01. A notification"
+echo "=================="
+listenerStart plant/a
+api POST v1/subscriptions '{"id": "urn:ngsi-ld:Subscription:S1", "type": "Subscription", "entities": [{"type": "T"}],
+                            "notification": {"endpoint": {"uri": "mqtt://127.0.0.1:'$MQTT_SERVER_PORT'/plant/a", "accept": "application/json"}}}'
+api POST v1/entities '{"id": "urn:ngsi-ld:T:E", "type": "T"}'
+notificationAwait urn:ngsi-ld:Subscription:S1 timesSent 1
+messagesAwait 1 | cut -d ' ' -f 1,2
+echo
+echo
+
+
+echo "02. A Bridge and its Channel, both ways"
+echo "======================================="
+api POST ex/v1/bridges '{"id": "urn:ngsi-ld:ContextBridge:b", "type": "ContextBridge", "plugin": "mqtt", "bridgeOptions": {"server": {"uri": "mqtt://127.0.0.1:'$MQTT_SERVER_PORT'"}}}'
+api POST ex/v1/channels '{"id": "urn:ngsi-ld:Channel:C1", "type": "Channel", "bridgeId": "urn:ngsi-ld:ContextBridge:b", "channelTarget": "tank/level", "channelKind": "topic",
+                          "entity": {"id": "urn:ngsi-ld:Tank:T", "type": "Tank"}, "entityAttribute": "level"}'
+devicePublish tank/level 7 retain
+entityAwait urn:ngsi-ld:Tank:T level '"level": 7' && echo "level is 7"
+listenerStart tank/level
+messagesAwait 1
+attrPatch urn:ngsi-ld:Tank:T level '{"value": 8}'
+messagesAwait 2
+echo
+echo
+
+
+--TEARDOWN--
+pidStop clients
+brokerStop
+serverStop
+
+--EXPECT--
+01. A notification
+==================
+201
+201
+ok timesSent=1 timesFailed=0
+plant/a qos0
+
+
+02. A Bridge and its Channel, both ways
+=======================================
+201
+201
+level is 7
+tank/level qos1 retained 7
+204
+tank/level qos1 retained 7
+tank/level qos0 8
+
+
