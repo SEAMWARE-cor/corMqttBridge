@@ -81,7 +81,9 @@ serverStart() {
   [ -x "$MQTT_TEST_DIR/mqttPeer" ] ||
     gcc -o "$MQTT_TEST_DIR/mqttPeer" "${REPO_ROOT:-.}/test/funcTests/tools/mqttPeer.c" -lmosquitto || return 1
 
-  { echo "listener $MQTT_SERVER_PORT 127.0.0.1"; [ $# -gt 0 ] || echo "allow_anonymous true"; printf '%s\n' "$@"; } > "$MQTT_TEST_DIR/mosquitto.conf"
+  # Started as root (the CI container), mosquitto drops to the user 'mosquitto', which cannot read the test's own
+  # key file or password file (openssl writes a key 0600, the owner the test runs as): it stays that user instead.
+  { echo "user $(id -un)"; echo "listener $MQTT_SERVER_PORT 127.0.0.1"; [ $# -gt 0 ] || echo "allow_anonymous true"; printf '%s\n' "$@"; } > "$MQTT_TEST_DIR/mosquitto.conf"
   mosquitto -c "$MQTT_TEST_DIR/mosquitto.conf" > "$MQTT_TEST_DIR/mosquitto.log" 2>&1 &
   echo $! > "$MQTT_TEST_DIR/mosquitto.pid"
 
